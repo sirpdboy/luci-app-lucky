@@ -7,8 +7,66 @@ on:
       - v*
 
 jobs:
+  get-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pkg_name: ${{ steps.pkg_info.outputs.pkg_name }}
+      pkg_version: ${{ steps.pkg_info.outputs.pkg_version }}
+      pkg_title: ${{ steps.pkg_info.outputs.pkg_title }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get version
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VERSION=${GITHUB_REF#refs/tags/}
+          else
+            VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "dev")
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Building version: $VERSION"
+
+      - name: Get package info
+        id: pkg_info
+        run: |
+          if [ -f "Makefile" ]; then
+            MAKEFILE="Makefile"
+          elif [ -f "luci-app-lucky/Makefile" ]; then
+            MAKEFILE="luci-app-lucky/Makefile"
+          else
+            MAKEFILE=""
+          fi
+
+          PKG_NAME=""
+          PKG_VERSION=""
+          PKG_TITLE=""
+
+          if [ -n "$MAKEFILE" ]; then
+            PKG_NAME=$(grep -E "^PKG_NAME[[:space:]]*[:=]" "$MAKEFILE" | head -1 | sed -E 's/^PKG_NAME[[:space:]]*[:=]+[[:space:]]*//' | tr -d '[:space:]' || echo "")
+            PKG_VERSION=$(grep -E "^PKG_VERSION[[:space:]]*[:=]" "$MAKEFILE" | head -1 | sed -E 's/^PKG_VERSION[[:space:]]*[:=]+[[:space:]]*//' | tr -d '[:space:]' || echo "")
+            PKG_TITLE=$(grep "TITLE:=" "$MAKEFILE" | head -1 | cut -d':=' -f2 | sed 's/^[ \t]*//;s/[ \t]*$//' || echo "")
+          fi
+
+          if [ -z "$PKG_NAME" ]; then
+            PKG_NAME="luci-app-lucky"
+          fi
+
+          if [ -z "$PKG_TITLE" ]; then
+            PKG_TITLE="LuCI App Lucky package"
+          fi
+
+          echo "pkg_name=$PKG_NAME" >> $GITHUB_OUTPUT
+          echo "pkg_version=$PKG_VERSION" >> $GITHUB_OUTPUT
+          echo "pkg_title=$PKG_TITLE" >> $GITHUB_OUTPUT
+          echo "Package info: name=$PKG_NAME version=$PKG_VERSION title=$PKG_TITLE"
+
   build:
-    name: Build ${{ matrix.arch }}-${{ matrix.sdk }}
+    name: Build ${{ matrix.arch }}-${{ matrix.sdk }} (v${{ needs.get-version.outputs.version }})
+    needs: get-version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -26,18 +84,29 @@ jobs:
           - x86_64
         sdk:
           - openwrt-24.10
-          - SNAPSHOT
+          - openwrt-25.12
 
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Build preparation
+        run: |
+          if [ "${{ matrix.arch }}" = "riscv64_riscv64" ] && [ "${{ matrix.sdk }}" = "openwrt-25.12" ]; then
+            echo "EFFECTIVE_ARCH=riscv64_generic" >> $GITHUB_ENV
+          else
+            echo "EFFECTIVE_ARCH=${{ matrix.arch }}" >> $GITHUB_ENV
+          fi
+
+          echo "RELEASE_ARCHIVE=${{ matrix.sdk }}-${{ matrix.arch }}.tar.gz" >> $GITHUB_ENV
+
       - name: Build packages
-        uses: sbwml/openwrt-gh-action-sdk@go1.25
+        uses: sirpdboy/gh-action-sdk@go1.27
         env:
           ARCH: ${{ matrix.arch }}-${{ matrix.sdk }}
           FEEDNAME: packages_ci
-          PACKAGES: luci-app-lucky
+          PACKAGES: ${{ needs.get-version.outputs.pkg_name }}
           NO_REFRESH_CHECK: true
 
       - name: Upload artifacts
@@ -45,22 +114,84 @@ jobs:
         with:
           name: ${{ matrix.arch }}-${{ matrix.sdk }}
           path: |
-            bin/packages/${{ matrix.arch }}/packages_ci/*.apk
-            bin/packages/riscv64_generic/packages_ci/*.apk
-            bin/packages/${{ matrix.arch }}/packages_ci/*.ipk
+            bin/packages/${{ env.EFFECTIVE_ARCH }}/packages_ci/*.apk
+            bin/packages/${{ env.EFFECTIVE_ARCH }}/packages_ci/*.ipk
+          if-no-files-found: ignore
+
       - name: Create release archive
         run: |
-          if [ "${{ matrix.arch }}" = "riscv64_riscv64" ] && [ "${{ matrix.sdk }}" = "SNAPSHOT" ]; then
-            tar -zcvf ${{ matrix.sdk }}-${{ matrix.arch }}.tar.gz -C bin/packages/riscv64_generic/ packages_ci
+          tar -zcvf ${{ env.RELEASE_ARCHIVE }} -C bin/packages/${{ env.EFFECTIVE_ARCH }}/ packages_ci
+
+      - name: Generate release notes
+        id: release_notes
+        env:
+          VERSION: ${{ needs.get-version.outputs.version }}
+          PKG_NAME: ${{ needs.get-version.outputs.pkg_name }}
+          PKG_VERSION: ${{ needs.get-version.outputs.pkg_version }}
+          PKG_TITLE: ${{ needs.get-version.outputs.pkg_title }}
+        run: |
+          cat > release-notes.md << 'EOF'
+          # 🚀 OpenWRT ${{ needs.get-version.outputs.pkg_name }} ${{ needs.get-version.outputs.version }}
+
+          ## 📦 包信息
+
+          | Package | Version | Description |
+          |---------|---------|-------------|
+          | `${{ needs.get-version.outputs.pkg_name }}` | `${{ needs.get-version.outputs.pkg_version || needs.get-version.outputs.version }}` | ${{ needs.get-version.outputs.pkg_title }} |
+
+          ## 🏗️ 编译提示
+          - OpenWRT 24.10 使用 `.ipk` 包；
+          - OpenWRT 25.12 使用 `.apk` 包。
+          - 请根据路由器 CPU 架构选择对应的压缩包。
+          - `riscv64_riscv64` 在 OpenWRT 25.12 下实际使用 `riscv64_generic` 目录。
+          - 压缩包命名格式：`<sdk>-<arch>.tar.gz`，解压后包含 `packages_ci` 目录。
+          - 上传到 Release 的压缩包会自动包含编译好的主题包。
+          ## 🏗️ Supported Architectures
+          aarch64_cortex-a53 # ARMv8 64-bit (Cortex-A53)
+          aarch64_cortex-a72 # ARMv8 64-bit (Cortex-A72)
+          aarch64_cortex-a76 # ARMv8 64-bit (Cortex-A76)
+          aarch64_generic # ARMv8 64-bit (Generic)
+          arm_cortex-a7 # ARMv7 32-bit (Cortex-A7)
+          arm_cortex-a9 # ARMv7 32-bit (Cortex-A9)
+          mips_24kc # MIPS 32-bit (24Kc)
+          mipsel_24kc # MIPSEL 32-bit (24Kc)
+          riscv64_riscv64 # RISC-V 64-bit
+          x86_64 # x86-64 64-bit
+          ## 📋 Changelog
+          EOF
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -n "$PREV_TAG" ]; then
+            echo "Changes since $PREV_TAG:" >> release-notes.md
+            echo "" >> release-notes.md
+            git log --pretty=format:"- %s (%h)" $PREV_TAG..HEAD | grep -v "Merge" >> release-notes.md
           else
-            tar -zcvf ${{ matrix.sdk }}-${{ matrix.arch }}.tar.gz -C bin/packages/${{ matrix.arch }}/ packages_ci
+            git log --pretty=format:"- %s (%h)" -10 >> release-notes.md
           fi
-      - name: Upload to release
-        uses: ncipollo/release-action@v1
-        with:
-          name: ${{ github.ref_name }}
+          echo "" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "## ⚠️ Notes" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "- Make sure to select the correct architecture for your router" >> release-notes.md
+          echo "- OpenWRT 24.10 uses IPK packages; OpenWRT 25.12 uses APK packages" >> release-notes.md
+          echo "- For issues or feature requests, please open an issue on GitHub" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "## 🙏 Credits" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "- LuCI App Lucky project contributors" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "notes<<EOF" >> $GITHUB_OUTPUT
+          cat release-notes.md >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "=== Generated Release Notes ==="
+          cat release-notes.md
+          - name: Upload to release
+          uses: ncipollo/release-action@v1
+          with:
+          name: OpenWRT ${{ needs.get-version.outputs.pkg_name }}  ${{ needs.get-version.outputs.version }}
+          tag: ${{ github.ref_name }}
           token: ${{ secrets.GITHUB_TOKEN }}
           allowUpdates: true
           replacesArtifacts: true
           prerelease: false
-          artifacts: "${{ matrix.sdk }}-${{ matrix.arch }}.tar.gz"
+          artifacts: "${{ env.RELEASE_ARCHIVE }}"
+          body: ${{ steps.release_notes.outputs.notes }}
